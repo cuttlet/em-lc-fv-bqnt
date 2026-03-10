@@ -91,7 +91,6 @@ class BQLClient:
         ticker: str,
         start_date: str,
         end_date: Optional[str] = None,
-        field: str = "px_last",
     ) -> pd.Series:
         """Fetch a single time series from BQL.
 
@@ -100,40 +99,28 @@ class BQLClient:
         if not self.available or not ticker:
             return pd.Series(dtype=float)
 
-        end_date = end_date or "0D"
         bq = self.bq
         bql = self._bql
 
-        dates = bq.func.range(start_date, end_date, frq="M")
-        fld = getattr(bq.data, field)(dates=dates)
-        req = bql.Request(ticker, fld)
+        # Build date range — BQL expects relative dates or date strings
+        date_range = bq.func.range(start_date, end_date or "0D", frq="M")
+        field = bq.data.px_last(dates=date_range)
+
+        req = bql.Request(ticker, field)
 
         try:
             resp = bq.execute(req)
-            df = resp[0].df()
+            raw = resp[0].df()
         except Exception as exc:
             logger.warning("BQL query failed for %s: %s", ticker, exc)
             return pd.Series(dtype=float)
 
-        if df.empty:
+        if raw.empty:
+            logger.warning("BQL returned empty data for %s", ticker)
             return pd.Series(dtype=float)
 
-        # BQL returns columns like DATE and the field name
-        # Normalize to a clean Series
-        if "DATE" in df.columns:
-            df["DATE"] = pd.to_datetime(df["DATE"])
-            s = df.set_index("DATE").iloc[:, -1]
-        else:
-            s = df.iloc[:, -1]
-            s.index = pd.to_datetime(s.index)
-
-        s = s.sort_index().dropna()
-        s.index.name = "date"
-
-        # Ensure month-end frequency
-        if not s.empty:
-            s = s.resample("ME").last().dropna()
-
+        s = self._extract_series(raw)
+        s.name = ticker
         return s
 
     def _query_multi_history(
@@ -141,7 +128,6 @@ class BQLClient:
         ticker_map: dict[str, str],
         start_date: str,
         end_date: Optional[str] = None,
-        field: str = "px_last",
     ) -> pd.DataFrame:
         """Fetch multiple time series, returning a DataFrame with CCY columns.
 
@@ -153,7 +139,6 @@ class BQLClient:
         if not self.available:
             return pd.DataFrame()
 
-        end_date = end_date or "0D"
         bq = self.bq
         bql = self._bql
 
@@ -163,35 +148,150 @@ class BQLClient:
             logger.warning("No valid tickers provided")
             return pd.DataFrame()
 
-        dates = bq.func.range(start_date, end_date, frq="M")
-        fld = getattr(bq.data, field)(dates=dates)
+        date_range = bq.func.range(start_date, end_date or "0D", frq="M")
+        field = bq.data.px_last(dates=date_range)
         tickers = list(active.values())
         ticker_to_ccy = {v: k for k, v in active.items()}
 
-        req = bql.Request(tickers, fld)
+        # BQL universe for multiple securities
+        universe = bq.univ.list(*tickers)
+        req = bql.Request(universe, field)
 
         try:
             resp = bq.execute(req)
-            df = resp[0].df()
+            raw = resp[0].df()
         except Exception as exc:
             logger.warning("BQL multi-query failed: %s", exc)
             return pd.DataFrame()
 
-        if df.empty:
+        if raw.empty:
+            logger.warning("BQL returned empty data for multi-query")
             return pd.DataFrame()
 
-        # Pivot: rows = dates, columns = CCY codes
-        # BQL returns an ID column with the ticker and DATE column
-        if "ID" in df.columns and "DATE" in df.columns:
-            df["DATE"] = pd.to_datetime(df["DATE"])
-            # Map ticker IDs back to CCY codes
-            df["ccy"] = df["ID"].map(ticker_to_ccy)
-            value_col = [c for c in df.columns if c not in ("ID", "DATE", "ccy")][0]
-            result = df.pivot(index="DATE", columns="ccy", values=value_col)
+        result = self._pivot_bql_response(raw, ticker_to_ccy)
+        return result
+
+    def _extract_series(self, raw: pd.DataFrame) -> pd.Series:
+        """Extract a clean time series from a BQL response DataFrame.
+
+        BQL .df() returns a DataFrame with:
+          - Index: MultiIndex (ID, DATE) or single DatetimeIndex
+          - Columns: the field value(s)
+        """
+        df = raw.copy()
+
+        # Get the value column (last column that isn't ID/DATE metadata)
+        value_col = df.columns[-1]
+
+        # Case 1: MultiIndex with (ID, DATE)
+        if isinstance(df.index, pd.MultiIndex):
+            df = df.reset_index()
+
+        # Normalize column names to lowercase for matching
+        col_map = {c: c.upper() for c in df.columns}
+        df_upper = df.rename(columns=col_map)
+
+        # Find the date column
+        date_col = None
+        for candidate in ["DATE", "DATES", "date", "dates"]:
+            uc = candidate.upper()
+            if uc in df_upper.columns:
+                date_col = [c for c in df.columns if c.upper() == uc][0]
+                break
+
+        # Find value column (not ID, not DATE)
+        skip = set()
+        for c in df.columns:
+            cu = c.upper()
+            if cu in ("ID", "DATE", "DATES", "TICKER"):
+                skip.add(c)
+        val_candidates = [c for c in df.columns if c not in skip]
+        value_col = val_candidates[-1] if val_candidates else df.columns[-1]
+
+        if date_col is not None:
+            df[date_col] = pd.to_datetime(df[date_col])
+            s = df.set_index(date_col)[value_col]
         else:
-            # Fallback: assume columns are tickers
+            # Index is already dates
+            df.index = pd.to_datetime(df.index)
+            s = df[value_col]
+
+        s = pd.to_numeric(s, errors="coerce")
+        s = s.sort_index().dropna()
+        s.index.name = "date"
+
+        # Resample to month-end
+        if not s.empty:
+            s = s.resample("ME").last().dropna()
+
+        return s
+
+    def _pivot_bql_response(
+        self,
+        raw: pd.DataFrame,
+        ticker_to_ccy: dict[str, str],
+    ) -> pd.DataFrame:
+        """Pivot a multi-security BQL response into CCY-column format.
+
+        BQL .df() for multiple securities returns:
+          - Index: MultiIndex (ID, DATE)  — or flat with ID column
+          - Columns: value field(s)
+        """
+        df = raw.copy()
+
+        # Reset MultiIndex if present
+        if isinstance(df.index, pd.MultiIndex):
+            df = df.reset_index()
+
+        # Normalize — find ID, DATE, and value columns
+        id_col = None
+        date_col = None
+        for c in df.columns:
+            cu = str(c).upper()
+            if cu in ("ID", "TICKER"):
+                id_col = c
+            elif cu in ("DATE", "DATES"):
+                date_col = c
+
+        skip = {id_col, date_col} - {None}
+        val_candidates = [c for c in df.columns if c not in skip]
+        value_col = val_candidates[-1] if val_candidates else df.columns[-1]
+
+        if id_col is None or date_col is None:
+            # Fallback: try treating each column as a ticker
+            logger.debug("BQL response has no ID/DATE columns, trying column-based")
+            df.index = pd.to_datetime(df.index)
             result = df.rename(columns=ticker_to_ccy)
-            result.index = pd.to_datetime(result.index)
+            result.index.name = "date"
+            result = result.resample("ME").last()
+            return result
+
+        df[date_col] = pd.to_datetime(df[date_col])
+        df[value_col] = pd.to_numeric(df[value_col], errors="coerce")
+
+        # Map ticker IDs to CCY codes
+        # BQL may return ID with or without yellow key suffix
+        def map_id(bbg_id):
+            bbg_id = str(bbg_id).strip()
+            if bbg_id in ticker_to_ccy:
+                return ticker_to_ccy[bbg_id]
+            # Try without yellow key (e.g. "GIBRZ10Y Index" → "GIBRZ10Y")
+            for tkr, ccy in ticker_to_ccy.items():
+                if bbg_id.startswith(tkr.split()[0]):
+                    return ccy
+            return bbg_id
+
+        df["ccy"] = df[id_col].apply(map_id)
+
+        # Pivot to wide format: date × ccy
+        try:
+            result = df.pivot_table(
+                index=date_col, columns="ccy", values=value_col,
+                aggfunc="last",
+            )
+        except Exception as exc:
+            logger.warning("Pivot failed: %s", exc)
+            return pd.DataFrame()
 
         result.index.name = "date"
         result = result.sort_index()
@@ -222,10 +322,18 @@ class BQLClient:
         from identifiers import YIELD_10Y_TICKERS
         ticker_map = {c: YIELD_10Y_TICKERS.get(c, "") for c in currencies}
 
+        active_count = sum(1 for v in ticker_map.values() if v)
+        logger.info("Fetching 10y yields for %d/%d tickers via BQL",
+                     active_count, len(ticker_map))
+
         df = self._query_multi_history(ticker_map, start_date, end_date)
 
         if not df.empty:
+            logger.info("Got 10y yields: %d rows, columns=%s",
+                        len(df), list(df.columns))
             _save_cache(cache_key, df)
+        else:
+            logger.warning("BQL returned no 10y yield data")
 
         return df
 
@@ -246,6 +354,7 @@ class BQLClient:
                 return self._filter_series(s, start_date, end_date)
 
         from identifiers import UST_REAL_TICKER
+        logger.info("Fetching UST real rate (%s) via BQL", UST_REAL_TICKER)
         s = self._query_single_history(UST_REAL_TICKER, start_date, end_date)
         s.name = "ust_10y_real"
 
@@ -417,7 +526,6 @@ class BQLClient:
 
           In January: ~100% CY forecast
           In December: ~100% NY forecast
-          This linearly blends from current year to next year forecast.
         """
         # Collect CY and NY tickers
         cy_map: dict[str, str] = {}
@@ -445,11 +553,9 @@ class BQLClient:
             return cy_df if not cy_df.empty else ny_df
 
         # Interpolate
-        cy_aligned = cy_df[common_ccys].reindex(cy_df.index.union(ny_df.index))
-        ny_aligned = ny_df[common_ccys].reindex(cy_df.index.union(ny_df.index))
-
-        cy_aligned = cy_aligned.ffill()
-        ny_aligned = ny_aligned.ffill()
+        all_dates = cy_df.index.union(ny_df.index)
+        cy_aligned = cy_df[common_ccys].reindex(all_dates).ffill()
+        ny_aligned = ny_df[common_ccys].reindex(all_dates).ffill()
 
         # Month-based weights
         months = cy_aligned.index.month  # 1-12
