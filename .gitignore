@@ -4,3 +4,4 @@ __pycache__/
 data/cache/
 data/results/
 .DS_Store
+.ipynb_checkpoints/

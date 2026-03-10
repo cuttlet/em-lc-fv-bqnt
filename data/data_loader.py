@@ -1,14 +1,16 @@
 """
 Unified data loader.
 
-Assembles the monthly panel DataFrame from Bloomberg (or manual CSV fallback)
-and FRED, ready for model estimation.
+Assembles the monthly panel DataFrame from BQL (or manual CSV fallback),
+ready for model estimation.
+
+In BQNT: uses BQL natively (no API keys needed).
+Offline:  falls back to CSVs in data/manual/.
 """
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -28,24 +30,22 @@ class DataLoader:
     """Load and assemble the monthly panel for the fair value model."""
 
     def __init__(self) -> None:
-        self._bbg = None
-        self._fred = None
+        self._bql = None
 
+    @property
+    def bql(self):
+        """Lazy-init the BQL client."""
+        if self._bql is None:
+            from data.bql_client import BQLClient
+            self._bql = BQLClient()
+        return self._bql
+
+    # Alias for backward compat (GBI-EM extension uses loader.bbg)
     @property
     def bbg(self):
-        if self._bbg is None:
-            from data.bloomberg_client import BloombergClient
-            self._bbg = BloombergClient()
-        return self._bbg
+        return self.bql
 
-    @property
-    def fred(self):
-        if self._fred is None:
-            from data.fred_client import FREDClient
-            self._fred = FREDClient()
-        return self._fred
-
-    # ── Main Load Method ─────────────────────────────────────────────────
+    # ── Main Load Method ─────────────────────────────────────────────
 
     def load(
         self,
@@ -70,64 +70,98 @@ class DataLoader:
             ``"ust_real"``     — Series, UST 10y real rate
             ``"fundamentals"`` — dict of DataFrames per variable
         """
-        # 1. Try Bloomberg, fall back to manual CSV
-        try:
-            yields_10y = self.bbg.get_10y_yields(
-                start_date=start_date, end_date=end_date, use_cache=use_cache
-            )
-        except NotImplementedError:
-            logger.info("Bloomberg unavailable — loading from manual CSV")
+        # 1. 10y yields: try BQL, fall back to CSV
+        yields_10y = pd.DataFrame()
+        if self.bql.available:
+            try:
+                yields_10y = self.bql.get_10y_yields(
+                    start_date=start_date, end_date=end_date, use_cache=use_cache
+                )
+            except Exception as exc:
+                logger.warning("BQL yield fetch failed: %s", exc)
+
+        if yields_10y.empty:
+            logger.info("Loading 10y yields from manual CSV")
             yields_10y = self._load_manual_csv("yields_10y")
 
         if yields_10y.empty:
             raise FileNotFoundError(
-                "No 10y yield data. Implement Bloomberg client or drop CSV in data/manual/."
+                "No 10y yield data. Fill in identifiers.py tickers "
+                "or place a CSV in data/manual/."
             )
 
         # 2. UST 10y real rate
-        ust_real = self.bbg.get_ust_real_rate(
-            start_date=start_date, end_date=end_date, use_cache=use_cache
-        )
+        ust_real = pd.Series(dtype=float, name="ust_10y_real")
+        if self.bql.available:
+            try:
+                ust_real = self.bql.get_ust_real_rate(
+                    start_date=start_date, end_date=end_date, use_cache=use_cache
+                )
+            except Exception as exc:
+                logger.warning("BQL UST real rate fetch failed: %s", exc)
+
+        if ust_real.empty:
+            logger.info("Loading UST real rate from manual CSV")
+            df_ust = self._load_manual_csv("ust_10y_real")
+            if not df_ust.empty:
+                ust_real = df_ust.iloc[:, 0]
+                ust_real.name = "ust_10y_real"
 
         # 3. Fundamentals
         fundamentals: dict[str, pd.DataFrame] = {}
 
         if model_type == "expectations":
-            try:
-                forecasts = self.bbg.get_consensus_forecasts(
-                    start_date=start_date, end_date=end_date, use_cache=use_cache
-                )
-                fundamentals.update(forecasts)
-            except NotImplementedError:
-                logger.info("Loading consensus forecasts from manual CSV")
-                for var in ["policy_rate_exp", "gdp_growth_exp",
-                            "current_account_exp", "budget_balance_exp"]:
+            if self.bql.available:
+                try:
+                    forecasts = self.bql.get_consensus_forecasts(
+                        start_date=start_date, end_date=end_date, use_cache=use_cache
+                    )
+                    fundamentals.update(forecasts)
+                except Exception as exc:
+                    logger.warning("BQL consensus fetch failed: %s", exc)
+
+            # CSV fallback for any missing variables
+            for var in ["policy_rate_exp", "gdp_growth_exp",
+                        "current_account_exp", "budget_balance_exp"]:
+                if var not in fundamentals:
                     df = self._load_manual_csv(var)
                     if not df.empty:
                         fundamentals[var] = df
         else:
-            try:
-                realized = self.bbg.get_realized_fundamentals(
-                    start_date=start_date, end_date=end_date, use_cache=use_cache
-                )
-                fundamentals.update(realized)
-            except NotImplementedError:
-                logger.info("Loading realized fundamentals from manual CSV")
-                for var in ["policy_rate", "gdp_growth", "current_account",
-                            "budget_balance", "govt_debt"]:
+            if self.bql.available:
+                try:
+                    realized = self.bql.get_realized_fundamentals(
+                        start_date=start_date, end_date=end_date, use_cache=use_cache
+                    )
+                    fundamentals.update(realized)
+                except Exception as exc:
+                    logger.warning("BQL realized fetch failed: %s", exc)
+
+            # CSV fallback for any missing variables
+            for var in ["policy_rate", "gdp_growth", "current_account",
+                        "budget_balance", "govt_debt"]:
+                if var not in fundamentals:
                     df = self._load_manual_csv(var)
                     if not df.empty:
                         fundamentals[var] = df
 
         # Government debt (used in both model types, always realized)
         if "govt_debt" not in fundamentals:
-            try:
-                real = self.bbg.get_realized_fundamentals(
-                    start_date=start_date, end_date=end_date, use_cache=use_cache
-                )
-                if "govt_debt" in real:
-                    fundamentals["govt_debt"] = real["govt_debt"]
-            except NotImplementedError:
+            if self.bql.available:
+                try:
+                    from identifiers import DEBT_REALIZED_TICKERS
+                    debt_map = {c: DEBT_REALIZED_TICKERS.get(c, "") for c in CCY_LIST}
+                    debt_df = self.bql._query_multi_history(
+                        debt_map, start_date, end_date
+                    )
+                    if not debt_df.empty:
+                        fundamentals["govt_debt"] = debt_df.rolling(
+                            12, min_periods=6
+                        ).mean()
+                except Exception:
+                    pass
+
+            if "govt_debt" not in fundamentals:
                 df = self._load_manual_csv("govt_debt")
                 if not df.empty:
                     fundamentals["govt_debt"] = df
@@ -151,7 +185,7 @@ class DataLoader:
             "model_type": model_type,
         }
 
-    # ── Panel Builder ────────────────────────────────────────────────────
+    # ── Panel Builder ────────────────────────────────────────────────
 
     def _build_panel(
         self,
@@ -212,7 +246,7 @@ class DataLoader:
         panel = panel.dropna(subset=["yield_10y"]).reset_index(drop=True)
         return panel
 
-    # ── Manual CSV Fallback ──────────────────────────────────────────────
+    # ── Manual CSV Fallback ──────────────────────────────────────────
 
     def _load_manual_csv(self, name: str) -> pd.DataFrame:
         """Load a CSV from data/manual/<name>.csv.

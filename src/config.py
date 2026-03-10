@@ -200,12 +200,8 @@ GBIEM_MATURITIES: dict[str, float] = {
 }
 
 # ── Display ──────────────────────────────────────────────────────────────────
-
-PLOTLY_DARK_THEME: dict = {
-    "plot_bgcolor": "#0e1117",
-    "paper_bgcolor": "#0e1117",
-    "font_color": "white",
-}
+# BQNT uses a light Jupyter theme — no dark overrides needed.
+# Chart styling is handled in src/dashboard.py via plotly_white template.
 
 REGION_COLOURS: dict[str, str] = {
     "LATAM": "#1f77b4",
